@@ -31,52 +31,115 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
+from google.auth.transport.requests import Request
+import webbrowser
+import os
+import sys
+
 # ---------------- Paths & constants ----------------
 APP_DIR = Path(__file__).resolve().parent
-TOKEN_FILE = str(APP_DIR / "token.json")
-CREDS_FILE = str(APP_DIR / "credentials.json")
+TOKEN_FILE = APP_DIR / "token.json"
+CREDS_FILE = APP_DIR / "credentials.json"
 USER = "me"
 
 # Scope that allows archive, trash and permanent delete
 SCOPE = "https://www.googleapis.com/auth/gmail.modify"
-# If you still encounter insufficientPermissions on batchDelete, you can try:
+# If you hit insufficientPermissions on batchDelete, bump to:
 # SCOPE = "https://mail.google.com/"
 
-# ---------------- Gmail auth helper ----------------
-def _load_service(required_scope: str):
-    """
-    Load token.json. If token lacks required_scope, refresh; if still missing, re-run OAuth flow.
-    Saves upgraded token back to token.json.
-    """
-    creds = None
+# we'll populate this after auth in main()
+GMAIL_SERVICE = None  # type: ignore
+
+
+# ---------------- Auth helpers ----------------
+def _creds_have_scope(creds: Optional[Credentials], required_scope: str) -> bool:
+    if not creds:
+        return False
+    if not creds.valid:
+        return False
     try:
-        creds = Credentials.from_authorized_user_file(TOKEN_FILE)
+        return creds.has_scopes([required_scope])
     except Exception:
-        creds = None
+        return False
 
-    def has_required(c):
+
+def authenticate_gmail(required_scope: str) -> Credentials:
+    """
+    Returns valid, scoped Credentials. Handles refresh, browser auth, and fallback.
+    Writes/updates token.json on success.
+    """
+    creds: Optional[Credentials] = None
+
+    # 1. Load token.json if present
+    if TOKEN_FILE.exists():
         try:
-            return c and c.valid and c.has_scopes([required_scope])
+            creds = Credentials.from_authorized_user_file(str(TOKEN_FILE))
         except Exception:
-            return False
+            creds = None
 
-    if not has_required(creds):
-        # Try refresh first
-        if creds and creds.refresh_token:
-            try:
-                from google.auth.transport.requests import Request
-                creds.refresh(Request())
-            except Exception:
-                creds = None
+    # 2. Refresh if expired
+    if creds and creds.refresh_token and (not creds.valid or not _creds_have_scope(creds, required_scope)):
+        try:
+            creds.refresh(Request())
+        except Exception:
+            # refresh failed, will do full flow
+            creds = None
 
-        if not has_required(creds):
-            flow = InstalledAppFlow.from_client_secrets_file(CREDS_FILE, [required_scope])
-            creds = flow.run_local_server(port=0)
+    # 3. If still no good creds (no token.json, wrong scope, etc.) → interactive login
+    if not _creds_have_scope(creds, required_scope):
+        # make sure credentials.json exists
+        if not CREDS_FILE.exists():
+            raise FileNotFoundError(
+                f"Missing {CREDS_FILE}. "
+                "Download your OAuth client secret JSON (Desktop app) and save it as credentials.json next to this script."
+            )
 
-        with open(TOKEN_FILE, "w") as f:
+        # Prefer opening browser in GUI mode on main thread
+        flow = InstalledAppFlow.from_client_secrets_file(str(CREDS_FILE), [required_scope])
+
+        # Be explicit about which browser to try. This helps on Linux.
+        # We'll try to register firefox if available, then fall back.
+        for candidate in ("/usr/bin/firefox", "/snap/bin/firefox", "/usr/bin/google-chrome", "/usr/bin/chromium-browser"):
+            if Path(candidate).exists():
+                try:
+                    webbrowser.register(
+                        "manualbrowser",
+                        None,
+                        webbrowser.BackgroundBrowser(candidate)
+                    )
+                    os.environ["BROWSER"] = "manualbrowser"
+                    break
+                except Exception:
+                    pass  # not fatal
+
+        try:
+            # This should pop your browser automatically.
+            creds = flow.run_local_server(
+                port=0,
+                open_browser=True,
+                prompt="consent",  # always show consent so you can pick the right account
+            )
+        except Exception as e_local:
+            print(f"[WARN] Browser auth via local server failed: {e_local}", file=sys.stderr)
+            print("[INFO] Falling back to console auth (copy/paste code).", file=sys.stderr)
+            # Fallback: manual copy/paste flow in terminal
+            creds = flow.run_console(prompt="consent")
+
+        # Save token.json
+        with TOKEN_FILE.open("w") as f:
             f.write(creds.to_json())
 
+    # Final sanity check
+    if not _creds_have_scope(creds, required_scope):
+        raise RuntimeError("Failed to obtain valid Gmail credentials with required scope.")
+
+    return creds  # type: ignore[return-value]
+
+
+def get_gmail_service(creds: Credentials):
+    """Small helper to build the Gmail API client."""
     return build("gmail", "v1", credentials=creds)
+
 
 # ---------------- Query + Gmail ops ----------------
 def build_query(keywords: List[str], senders: List[str], inbox_only: bool) -> str:
@@ -89,6 +152,7 @@ def build_query(keywords: List[str], senders: List[str], inbox_only: bool) -> st
 
     if keywords:
         def q(w: str) -> str:
+            # wrap multi-word terms in quotes
             return f'"{w}"' if (" " in w and not (w.startswith('"') and w.endswith('"'))) else w
         parts.append("(" + " OR ".join([q(k) for k in keywords]) + ")")
 
@@ -97,56 +161,98 @@ def build_query(keywords: List[str], senders: List[str], inbox_only: bool) -> st
 
     return " ".join(parts).strip()
 
+
 def list_message_ids(service, query: str, limit: Optional[int]) -> List[str]:
     ids: List[str] = []
     token = None
     while True:
-        resp = service.users().messages().list(userId=USER, q=query, pageToken=token, maxResults=500).execute()
+        resp = service.users().messages().list(
+            userId=USER,
+            q=query,
+            pageToken=token,
+            maxResults=500
+        ).execute()
         ids.extend([m["id"] for m in resp.get("messages", [])])
+
         if limit and len(ids) >= limit:
             return ids[:limit]
+
         token = resp.get("nextPageToken")
         if not token:
             break
+
     return ids
+
 
 def fetch_preview_rows(service, ids: List[str], max_preview: int = 200) -> List[Tuple[str, str, str]]:
     rows = []
     for mid in ids[:max_preview]:
         msg = service.users().messages().get(
-            userId=USER, id=mid, format="metadata", metadataHeaders=["From", "Subject"]
+            userId=USER,
+            id=mid,
+            format="metadata",
+            metadataHeaders=["From", "Subject"]
         ).execute()
         headers = {h["name"]: h["value"] for h in msg.get("payload", {}).get("headers", [])}
-        rows.append((mid, headers.get("From", "?"), headers.get("Subject", "(no subject)")))
+        rows.append(
+            (
+                mid,
+                headers.get("From", "?"),
+                headers.get("Subject", "(no subject)")
+            )
+        )
     return rows
 
+
 def batch_archive(service, ids: List[str]):
+    # remove INBOX label in chunks
     for i in range(0, len(ids), 1000):
         service.users().messages().batchModify(
-            userId=USER, body={"ids": ids[i:i+1000], "removeLabelIds": ["INBOX"]}
+            userId=USER,
+            body={"ids": ids[i:i+1000], "removeLabelIds": ["INBOX"]}
         ).execute()
 
+
 def trash_individually(service, ids: List[str], progress_cb=None):
+    # Gmail doesn't offer batchTrash on the API, so we loop
     for idx, mid in enumerate(ids, start=1):
         service.users().messages().trash(userId=USER, id=mid).execute()
         if progress_cb:
             progress_cb(idx, len(ids))
-        time.sleep(0.03)  # gentle on API
+        time.sleep(0.03)  # be gentle on API quota
+
 
 def batch_delete(service, ids: List[str]):
     for i in range(0, len(ids), 1000):
-        service.users().messages().batchDelete(userId=USER, body={"ids": ids[i:i+1000]}).execute()
+        service.users().messages().batchDelete(
+            userId=USER,
+            body={"ids": ids[i:i+1000]}
+        ).execute()
+
 
 # ---------------- Worker thread -------------------
-def run_operation(op: str, keywords: List[str], senders: List[str], inbox_only: bool,
-                  limit: Optional[int], outq: queue.Queue):
+def run_operation(op: str,
+                  keywords: List[str],
+                  senders: List[str],
+                  inbox_only: bool,
+                  limit: Optional[int],
+                  outq: queue.Queue):
+    """
+    Runs in a background thread after you click Run.
+    Uses the already-authenticated global GMAIL_SERVICE.
+    """
+    global GMAIL_SERVICE
     try:
+        if GMAIL_SERVICE is None:
+            outq.put(("error", "Gmail service not initialized. (Auth failed?)"))
+            return
+
         query = build_query(keywords, senders, inbox_only)
         if not query:
             outq.put(("error", "Please enter at least one keyword or one sender."))
             return
 
-        svc = _load_service(SCOPE)
+        svc = GMAIL_SERVICE
 
         outq.put(("status", f"Running query: {query}"))
         ids = list_message_ids(svc, query, limit)
@@ -165,21 +271,25 @@ def run_operation(op: str, keywords: List[str], senders: List[str], inbox_only: 
         if op == "archive":
             batch_archive(svc, ids)
             outq.put(("done", f"Archived {len(ids)} messages (removed from Inbox)."))
+
         elif op == "trash":
-            def cb(done, total): outq.put(("progress", (done, total)))
+            def cb(done, total):
+                outq.put(("progress", (done, total)))
             trash_individually(svc, ids, progress_cb=cb)
             outq.put(("done", f"Moved {len(ids)} messages to Trash."))
+
         elif op == "delete":
             batch_delete(svc, ids)
             outq.put(("done", f"Permanently deleted {len(ids)} messages."))
+
         else:
             outq.put(("error", f"Unknown operation: {op}"))
+
     except HttpError as e:
         outq.put(("error", f"Gmail API error: {e}"))
-    except FileNotFoundError as e:
-        outq.put(("error", f"Missing file: {e}. Put credentials.json next to this script."))
     except Exception as e:
         outq.put(("error", f"Unexpected error: {e!r}"))
+
 
 # ---------------- Tkinter GUI --------------------
 class App(tk.Tk):
@@ -217,10 +327,12 @@ class App(tk.Tk):
         row5.grid(row=5, column=0, sticky="w", pady=(0, 6))
         ttk.Label(row5, text="Action:").pack(side="left", padx=(0, 8))
         self.var_action = tk.StringVar(value="preview")
-        for text, val in [("Preview (dry-run)", "preview"),
-                          ("Archive", "archive"),
-                          ("Trash", "trash"),
-                          ("Delete (permanent!)", "delete")]:
+        for text, val in [
+            ("Preview (dry-run)", "preview"),
+            ("Archive", "archive"),
+            ("Trash", "trash"),
+            ("Delete (permanent!)", "delete"),
+        ]:
             ttk.Radiobutton(row5, text=text, value=val, variable=self.var_action).pack(side="left", padx=(0, 10))
 
         row6 = ttk.Frame(frm_input)
@@ -336,7 +448,10 @@ class App(tk.Tk):
                 "trash": "Move to Trash",
                 "delete": "PERMANENTLY DELETE"
             }[op]
-            if not messagebox.askokcancel("Confirm", f"About to {msg} matching messages.\nProceed?"):
+            if not messagebox.askokcancel(
+                "Confirm",
+                f"About to {msg} matching messages.\nProceed?"
+            ):
                 return
 
         # Reset UI
@@ -357,4 +472,11 @@ class App(tk.Tk):
 
 
 if __name__ == "__main__":
+    # 1. Authenticate ON MAIN THREAD so browser can pop
+    creds = authenticate_gmail(SCOPE)
+
+    # 2. Build Gmail API client once, stash globally
+    GMAIL_SERVICE = get_gmail_service(creds)
+
+    # 3. Launch UI
     App().mainloop()
