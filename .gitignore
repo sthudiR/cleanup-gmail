@@ -1,0 +1,56 @@
+cr# Python bytecode / caches
+
+**pycache**/
+*.py[cod]
+*$py.class
+
+# Build artifacts
+
+build/
+dist/
+.eggs/
+*.egg-info/
+
+# Testing / coverage
+
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+.cache/
+
+# Virtual environments
+
+.venv/
+venv/
+ENV/
+env/
+
+# Logs
+
+logs/
+*.log
+
+# Environment / secrets (keep private!)
+
+.env
+.env.*
+credentials.json
+client_secret*.json
+token.json
+
+# OS / Editor junk
+
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.code-workspace
+
+# Misc
+pip-wheel-metadata/
+# Pipenv files
+Pipfile
+Pipfile.lock
